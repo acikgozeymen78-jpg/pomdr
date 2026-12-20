@@ -89,6 +89,7 @@ label{display:block;color:var(--mu);font-size:12.5px;margin:12px 0 5px}
 #alarm{margin-top:10px;padding:10px 14px;border-radius:12px;background:rgba(255,207,112,.15);border:1px solid var(--amb);color:var(--amb)}
 #alarm.over{animation:pulse 1s infinite;background:rgba(255,122,138,.2);border-color:var(--red);color:#ffd0d5}
 @keyframes pulse{50%{box-shadow:0 0 30px rgba(255,122,138,.5)}}
+#alarm{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .dock{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:10;display:flex;gap:8px;padding:10px;width:max-content;max-width:calc(100% - 24px)}
 .dock .btn{padding:11px 20px}
 /* chat */
@@ -145,7 +146,7 @@ label{display:block;color:var(--mu);font-size:12.5px;margin:12px 0 5px}
     <label for="pw" id="pwl">Oda şifresi (boş bırakırsan şifresiz olur)</label><input id="pw" type="password" autocomplete="off">
     <p id="lerr" role="alert"></p>
     <button class="btn pri" id="go" type="button">Odayı kur</button>
-    <p class="hint">Şifre düz metin saklanmaz: rastgele tuz + SHA-256 özeti tutulur. Gerçek zamanlı bağlayıcı eklenene kadar odalar yalnızca bu tarayıcının sekmeleri arasında paylaşılır.</p>
+    <p class="hint">Şifre düz metin saklanmaz: rastgele tuz + SHA-256 özeti tutulur. FIREBASE_CONFIG boşsa odalar yalnızca bu tarayıcının sekmeleri arasında, doluysa tüm cihazlarda canlı paylaşılır.</p>
   </section>
 </main>
 
@@ -155,7 +156,7 @@ label{display:block;color:var(--mu);font-size:12.5px;margin:12px 0 5px}
     <span>Oda</span><span class="code" id="rcode"></span>
     <button class="btn sm" id="copy" type="button">Kopyala</button>
     <span class="sp"></span>
-    <span id="who" style="color:var(--mu)"></span>
+    <span class="tag" id="mode" title="Senkron modu"></span><span id="who" style="color:var(--mu)"></span>
     <button class="btn sm" id="chatBtn" type="button">Sohbet<span class="badge" id="badge" hidden>0</span></button>
     <button class="btn sm" id="leave" type="button">Çık</button>
   </header>
@@ -169,7 +170,7 @@ label{display:block;color:var(--mu);font-size:12.5px;margin:12px 0 5px}
     <div class="row"><strong id="dstat"></strong><span class="pills" id="modes"><button class="btn sm" type="button" data-mode="free">Serbest</button><button class="btn sm" type="button" data-mode="50/10">50/10</button><button class="btn sm" type="button" data-mode="25/5">25/5</button></span></div>
     <div class="bar"><i id="prog"></i></div>
     <div class="row"><span class="sub" id="progt"></span><span id="pomo" style="font-weight:600"></span></div>
-    <div id="alarm" hidden></div>
+    <div id="alarm" hidden><span id="alt"></span><button class="btn sm" id="pull" type="button" hidden>Masayı derse çek</button></div>
   </section>
   <div class="pair" id="s23"></div>
  </div>
@@ -222,6 +223,9 @@ window.addEventListener('error',function(e){s('Hata: '+(e.message||'bilinmeyen')
 window.addEventListener('unhandledrejection',function(e){s('Hata: '+(e.reason&&e.reason.message||e.reason))});})();
 </script>
 <script>
+/* ===== FIREBASE_CONFIG (tek yer) =====
+   Firebase konsolu > Proje ayarları > Web uygulaması'ndan al. apiKey veya databaseURL boşsa yerel mod çalışır. */
+const FIREBASE_CONFIG={apiKey:"",authDomain:"",databaseURL:"",projectId:"",appId:""};
 (()=>{
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -232,22 +236,63 @@ const fmt=ms=>{const s=Math.max(0,Math.floor(ms/1000)),h=Math.floor(s/3600),m=Ma
 const dk=ms=>(ms/60000).toFixed(1).replace('.0','')+' dk';
 function toast(t){const p=document.createElement('p');p.textContent=t;$('#toast').appendChild(p);setTimeout(()=>p.remove(),4200)}
 
-/* ===== TODO: REALTIME_ADAPTER =====
-   Senkron katmanı. Varsayılan: localStorage (kalıcılık) + BroadcastChannel (anlık, aynı tarayıcı).
-   Firebase / WebSocket / kendi API'n için yalnızca bu 4 fonksiyonu değiştir:
-     load(code) -> oda nesnesi (yerel önbellekten, eşzamanlı)   save(code, room)
-     publish({type:'update'|'typing', code, ...})                subscribe(fn)  // uzaktan gelen mesajda fn(msg) çağır
-   Eşzamansız sunucu kullanırsan: gelen veriyi önbelleğe yaz, sonra subscribe edilenlere {type:'update'} gönder. */
+/* TODO: REALTIME_ADAPTER */
+/* Sync arayüzü: ready, mode, fetch, create, update, attach, detach, load, publish, subscribe, putImg, img
+   Firebase yolları: rooms/<kod> (oda+koltuk+kronometre+sohbet), imgs/<kod>/<id> (fotoğraf), fx/<kod> (yazıyor/bildirim).
+   FIREBASE_CONFIG boşsa ya da SDK yüklenemezse BroadcastChannel + localStorage yerel moduna düşer. */
 const Sync=(()=>{
-  const K=c=>'sr:room:'+c;let bc=null;const subs=[];
-  try{bc=new BroadcastChannel('studyroom-v1');bc.onmessage=e=>subs.forEach(f=>f(e.data))}catch(e){}
-  addEventListener('storage',e=>{if(e.key&&e.key.indexOf('sr:room:')===0)subs.forEach(f=>f({type:'update',code:e.key.slice(8)}))});
-  return{
-    load(c){try{return JSON.parse(localStorage.getItem(K(c)))}catch(e){return null}},
-    save(c,r){try{localStorage.setItem(K(c),JSON.stringify(r))}catch(e){throw new Error('Depolama dolu. Eski fotoğrafları silmen gerekebilir.')}},
-    publish(m){if(bc)bc.postMessage(m)},
+  const K=c=>'sr:room:'+c,subs=[],cache={},imgs={};let db=null,bc=null,mode='local',offs=[];
+  const emit=m=>subs.forEach(f=>{try{f(m)}catch(e){console.error(e)}});
+  const clean=r=>JSON.parse(JSON.stringify(r));
+  const arr=v=>Array.isArray(v)?v:Object.values(v||{});
+  const norm=r=>{if(!r)return null;r.seats=[0,1,2,3].map(i=>(r.seats&&r.seats[i])||null);r.seats.forEach(s=>{if(s)s.log=arr(s.log).map(arr)});r.chat=arr(r.chat);r.chat.forEach(m=>m.notes=arr(m.notes));return r};
+  const lsLoad=c=>{try{return norm(JSON.parse(localStorage.getItem(K(c))))}catch(e){return null}};
+  const lsSave=(c,r)=>{try{localStorage.setItem(K(c),JSON.stringify(r))}catch(e){throw new Error('Depolama dolu. Eski fotoğrafları silmen gerekebilir.')}};
+  const loadJs=u=>new Promise((ok,no)=>{const t=document.createElement('script');t.src=u;t.onload=ok;t.onerror=()=>no(new Error('Firebase SDK yüklenemedi'));document.head.appendChild(t)});
+  try{bc=new BroadcastChannel('studyroom-v1');bc.onmessage=e=>emit(e.data)}catch(e){}
+  addEventListener('storage',e=>{if(mode==='local'&&e.key&&e.key.indexOf('sr:room:')===0)emit({type:'update',code:e.key.slice(8)})});
+  async function init(){
+    const C=FIREBASE_CONFIG;if(!(C&&C.apiKey&&C.databaseURL))return;
+    try{
+      const b='https://www.gstatic.com/firebasejs/10.12.2/';
+      await loadJs(b+'firebase-app-compat.js');await loadJs(b+'firebase-database-compat.js');
+      firebase.initializeApp(C);db=firebase.database();mode='live';
+    }catch(e){db=null;mode='local';setTimeout(()=>toast('Firebase bağlanamadı, yerel moda geçildi.'),300)}
+  }
+  const ref=p=>db.ref(p);
+  const api={
+    get mode(){return mode},
+    ready:init(),
+    async fetch(c){if(mode==='live'){const s=await ref('rooms/'+c).once('value');return cache[c]=norm(s.val())}return lsLoad(c)},
+    async create(c,r){if(mode==='live'){await ref('rooms/'+c).set(clean(r));cache[c]=norm(clean(r))}else lsSave(c,r)},
+    load(c){return mode==='live'?(cache[c]||null):lsLoad(c)},
+    async update(c,fn){
+      if(mode==='live'){
+        const res=await ref('rooms/'+c).transaction(cur=>{const r=norm(cur||(cache[c]&&clean(cache[c])));if(!r)return;fn(r);r.rev=(r.rev||0)+1;return clean(r)},undefined,false);
+        if(!res.committed)throw new Error('Oda bulunamadı veya güncellenemedi.');
+        return cache[c]=norm(res.snapshot.val());
+      }
+      const r=lsLoad(c);if(!r)throw new Error('Oda artık bulunamıyor.');
+      fn(r);r.rev=(r.rev||0)+1;lsSave(c,r);api.publish({type:'update',code:c});return r;
+    },
+    attach(c){
+      if(mode!=='live')return;api.detach();
+      const r=ref('rooms/'+c),im=ref('imgs/'+c),fx=ref('fx/'+c);let first=true,last=0;
+      r.on('value',s=>{cache[c]=norm(s.val());emit({type:'update',code:c})});
+      im.on('child_added',s=>{imgs[s.key]=s.val();emit({type:'update',code:c})});
+      fx.on('value',s=>{const v=s.val();if(first){first=false;last=v&&v.ts||0;return}if(v&&v.ts!==last){last=v.ts;emit(Object.assign({},v,{code:c}))}});
+      offs=[()=>r.off(),()=>im.off(),()=>fx.off()];
+    },
+    detach(){offs.forEach(f=>f());offs=[]},
+    publish(m){
+      if(mode==='live'){if(m.type!=='update')ref('fx/'+m.code).set(Object.assign({},m,{ts:Date.now()+Math.random()})).catch(()=>{})}
+      else if(bc)bc.postMessage(m);
+    },
+    async putImg(c,id,d){if(mode!=='live')return d;await ref('imgs/'+c+'/'+id).set(d);imgs[id]=d;return 'ref:'+id},
+    img(v){return v&&v.indexOf('ref:')===0?(imgs[v.slice(4)]||''):(v||'')},
     subscribe(f){subs.push(f)}
   };
+  return api;
 })();
 /* ===== /REALTIME_ADAPTER ===== */
 
@@ -261,18 +306,18 @@ function bad(m,sh){$('#lerr').textContent=m;if(sh){const c=$('#lcard');c.classLi
 function setMode(m){mode=m;$('#seg').dataset.m=m;$('#codeRow').hidden=m!=='join';$('#go').textContent=m==='create'?'Odayı kur':'Odaya katıl';$('#pwl').textContent=m==='create'?'Oda şifresi (boş bırakırsan şifresiz olur)':'Oda şifresi (şifreliyse)';$('#lerr').textContent=''}
 $$('#seg button').forEach(b=>b.onclick=()=>setMode(b.dataset.m));
 async function enter(){
-  const nick=$('#nick').value.trim(),pw=$('#pw').value;bad('');
+  const nick=$('#nick').value.trim(),pw=$('#pw').value;bad('');await Sync.ready;
   if(!nick)return bad('Takma adını yaz.');
   if(!(window.crypto&&crypto.subtle))return bad('Şifre özeti için güvenli bağlam (https) gerekli. GitHub Pages üzerinde çalışır.');
   if(mode==='create'){
-    let c;do{c=String(100000+Math.floor(Math.random()*900000))}while(Sync.load(c));
+    let c;do{c=String(100000+Math.floor(Math.random()*900000))}while(await Sync.fetch(c));
     const r=mk(c);if(pw){const salt=rnd()+rnd();r.pw={salt,hash:await hash(pw,salt)}}
-    Sync.save(c,r);join(c,nick);toast('Oda kuruldu. Kod: '+c);
+    await Sync.create(c,r);join(c,nick);toast('Oda kuruldu. Kod: '+c);
   }else{
     const c=$('#code').value.trim();
     if(!/^\d{6}$/.test(c))return bad('Oda kodu 6 haneli bir sayı olmalı.');
-    const r=Sync.load(c);
-    if(!r)return bad('Bu kodla oda bulunamadı. Gerçek zamanlı bağlayıcı eklenene kadar odalar yalnızca bu tarayıcıda görünür.');
+    const r=await Sync.fetch(c);
+    if(!r)return bad('Bu kodla oda bulunamadı.'+(Sync.mode==='local'?' Yerel modda odalar yalnızca bu tarayıcıda görünür.':''));
     if(r.pw){
       if(!pw)return bad('Bu oda şifreli. Şifreyi gir.',true);
       if(await hash(pw,r.pw.salt)!==r.pw.hash)return bad('Şifre yanlış. Kontrol edip tekrar dene.',true);
@@ -283,19 +328,17 @@ async function enter(){
 $('#go').onclick=()=>enter().catch(e=>bad(e.message));
 ['#nick','#code','#pw'].forEach(s=>$(s).addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click()}));
 function join(c,nick){
-  code=c;me.nick=nick;sessionStorage.sr_sess=JSON.stringify({c,nick});room=Sync.load(c);
+  code=c;me.nick=nick;sessionStorage.sr_sess=JSON.stringify({c,nick});Sync.attach(c);room=Sync.load(c);
+  $('#mode').textContent=Sync.mode==='live'?'Canlı':'Yerel';
   seen=room.chat.length;unread=0;$('#login').hidden=true;$('#room').hidden=false;
   $('#rcode').textContent=c;$('#who').textContent=nick;$('#pw').value='';render();
 }
-$('#leave').onclick=()=>{sessionStorage.removeItem('sr_sess');code=room=null;$('#room').hidden=true;$('#login').hidden=false;$('#chat').classList.remove('open')};
+$('#leave').onclick=()=>{sessionStorage.removeItem('sr_sess');Sync.detach();code=room=null;$('#room').hidden=true;$('#login').hidden=false;$('#chat').classList.remove('open')};
 $('#copy').onclick=()=>{try{navigator.clipboard.writeText(code);toast('Oda kodu kopyalandı')}catch(e){toast('Kod: '+code)}};
 
 /* ---- durum ---- */
 function mutate(fn){
-  const r=Sync.load(code);if(!r)return showGone();
-  fn(r);r.rev=(r.rev||0)+1;
-  try{Sync.save(code,r)}catch(e){toast(e.message);return}
-  room=r;Sync.publish({type:'update',code,from:me.id});render();
+  return Sync.update(code,fn).then(r=>{room=r;render()}).catch(e=>toast(e.message||'Kaydedilemedi'));
 }
 function showGone(){toast('Oda artık bulunamıyor.')}
 const myIdx=()=>room.seats.findIndex(s=>s&&s.owner===me.id);
@@ -336,12 +379,12 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b&
 
 $('#bStart').onclick=()=>{
   const first=!room.t.started;
-  mutate(r=>{const s=r.seats[myIdx2(r)];if(!s||s.st!=='idle')return;s.st='study';s.since=Date.now();if(!r.t.started){r.t.started=true;r.t.by=s.name;r.t.pStart=Date.now()}});
-  if(first)say('Masa derse çekildi. İlk başlatan: '+room.seats[myIdx()].name);
+  mutate(r=>{const s=r.seats[myIdx2(r)];if(!s||s.st!=='idle')return;s.st='study';s.since=Date.now();if(!r.t.started){r.t.started=true;r.t.by=s.name;r.t.byId=me.id;r.t.pStart=Date.now()}}).then(()=>{if(first)say('Masa derse çekildi. İlk başlatan: '+room.t.by)});
 };
 $('#bBreak').onclick=()=>mutate(r=>{const s=r.seats[myIdx2(r)],n=Date.now();if(!s||s.st!=='study')return;s.study+=n-s.since;s.st='break';s.since=n});
 $('#bResume').onclick=()=>mutate(r=>{const s=r.seats[myIdx2(r)],n=Date.now();if(!s||s.st!=='break')return;const d=n-s.since;s.brk+=d;s.last=d;s.log.push([s.since,n]);s.log=s.log.slice(-50);s.st='study';s.since=n;});
 
+$('#pull').onclick=()=>{mutate(r=>{const n=Date.now();r.seats.forEach(s=>{if(s&&s.st==='break'){const d=n-s.since;s.brk+=d;s.last=d;s.log.push([s.since,n]);s.log=s.log.slice(-50);s.st='study';s.since=n}})});say('Masa derse çekildi.')};
 $$('#modes button').forEach(b=>b.onclick=()=>mutate(r=>{r.t.mode=b.dataset.mode;r.t.pStart=Date.now()}));
 [['#gGoal','goal',10,1440],['#gQuota','quota',1,60],['#gCommon','common',1,60]].forEach(([id,k,lo,hi])=>$(id).onchange=e=>{const v=Math.min(hi,Math.max(lo,+e.target.value||lo));mutate(r=>r.t[k]=v)});
 
@@ -392,7 +435,8 @@ function tick(){
   if(occ>=2&&allBrk){
     const since=Math.max(...room.seats.filter(Boolean).map(s=>s.since)),d=n-since,over=d>t.common*6e4;
     al.hidden=false;al.classList.toggle('over',over);
-    al.textContent=over?'Ara uzadı, derse dön! Ortak ara '+fmt(d)+' (sınır '+t.common+' dk)':'Ortak ara: '+fmt(d)+' / '+t.common+' dk';
+    $('#alt').textContent=over?'Ara uzadı, derse dön! Ortak ara '+fmt(d)+' (sınır '+t.common+' dk). Masayı ilk başlatan ('+t.by+') derse çeker.':'Ortak ara: '+fmt(d)+' / '+t.common+' dk';
+    $('#pull').hidden=!(over&&(t.byId===me.id||!room.seats.some(x=>x&&x.owner===t.byId)));
     if(over&&!warned){warned=true;toast('Ara uzadı, derse dön!')}
   }else{al.hidden=true;warned=false}
 }
@@ -407,21 +451,21 @@ $$('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;$$('[data-tab]').fo
 function renderChat(force){
   const el=$('#msgs'),near=el.scrollHeight-el.scrollTop-el.clientHeight<80;
   $('#msgs').hidden=tab!=='chat';$('#cardsv').hidden=tab!=='cards';
-  el.innerHTML=room.chat.length?room.chat.map(m=>`<div class="m ${m.uid===me.id?'me':''}"><b>${esc(m.who)}</b>${m.img?`<img src="${m.img}" alt="Soru fotoğrafı" data-a="lb" data-id="${m.id}">`:''}${m.text?`<p>${esc(m.text)}</p>`:''}${m.pin?'<span class="chip">Soru kartı</span>':''}${m.solved?'<span class="chip ok">Çözüldü</span>':''}<time>${hhmm(m.t)}</time></div>`).join(''):'<p class="sub" style="margin:auto;text-align:center">Henüz mesaj yok. Takıldığın soruyu fotoğrafla gönder.</p>';
+  el.innerHTML=room.chat.length?room.chat.map(m=>`<div class="m ${m.uid===me.id?'me':''}"><b>${esc(m.who)}</b>${m.img?`<img src="${Sync.img(m.img)}" alt="Soru fotoğrafı" data-a="lb" data-id="${m.id}">`:''}${m.text?`<p>${esc(m.text)}</p>`:''}${m.pin?'<span class="chip">Soru kartı</span>':''}${m.solved?'<span class="chip ok">Çözüldü</span>':''}<time>${hhmm(m.t)}</time></div>`).join(''):'<p class="sub" style="margin:auto;text-align:center">Henüz mesaj yok. Takıldığın soruyu fotoğrafla gönder.</p>';
   const cards=room.chat.filter(m=>m.img&&m.pin);
-  $('#cardsv').innerHTML=cards.length?cards.map(m=>`<div data-a="lb" data-id="${m.id}"><img src="${m.img}" alt="Soru kartı"><span class="chip ${m.solved?'ok':''}">${m.solved?'Çözüldü':'Açık'} · ${(m.notes||[]).length} not</span></div>`).join(''):'<p class="sub" style="grid-column:1/-1;padding:12px">Sabitlenmiş soru kartı yok. Bir fotoğrafı açıp “Soru Kartı Olarak Sabitle”ye bas.</p>';
+  $('#cardsv').innerHTML=cards.length?cards.map(m=>`<div data-a="lb" data-id="${m.id}"><img src="${Sync.img(m.img)}" alt="Soru kartı"><span class="chip ${m.solved?'ok':''}">${m.solved?'Çözüldü':'Açık'} · ${(m.notes||[]).length} not</span></div>`).join(''):'<p class="sub" style="grid-column:1/-1;padding:12px">Sabitlenmiş soru kartı yok. Bir fotoğrafı açıp “Soru Kartı Olarak Sabitle”ye bas.</p>';
   if(near||force)el.scrollTop=el.scrollHeight;
 }
-function post(o){mutate(r=>{r.chat.push(Object.assign({id:rnd(),uid:me.id,who:me.nick,t:Date.now(),notes:[]},o));r.chat=r.chat.slice(-120)});seen=room.chat.length}
+function post(o){mutate(r=>{r.chat.push(Object.assign({id:rnd(),uid:me.id,who:me.nick,t:Date.now(),notes:[]},o));r.chat=r.chat.slice(-120)}).then(()=>{seen=room.chat.length})}
 function sendText(){const v=$('#mtxt').value.trim();if(!v)return;$('#mtxt').value='';post({text:v})}
 $('#send').onclick=sendText;
 $('#mtxt').addEventListener('keydown',e=>{if(e.key==='Enter')sendText()});
 let lastTy=0;$('#mtxt').addEventListener('input',()=>{const n=Date.now();if(n-lastTy>1500){lastTy=n;Sync.publish({type:'typing',code,who:me.nick,from:me.id})}});
 $('#photoB').onclick=()=>$('#file').click();
-function shrink(f){return new Promise((res,rej)=>{const u=URL.createObjectURL(f),im=new Image();im.onload=()=>{const k=Math.min(1,900/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);res(c.toDataURL('image/jpeg',.72))};im.onerror=()=>rej(new Error('Görsel okunamadı.'));im.src=u})}
+function shrink(f){return new Promise((res,rej)=>{const u=URL.createObjectURL(f),im=new Image();im.onload=()=>{const k=Math.min(1,900/im.width,1600/im.height),c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);res(c.toDataURL('image/jpeg',.72))};im.onerror=()=>rej(new Error('Görsel okunamadı.'));im.src=u})}
 $('#file').onchange=async e=>{
   const files=[...e.target.files];e.target.value='';
-  for(const f of files){if(!/^image\//.test(f.type))continue;try{post({img:await shrink(f),text:$('#mtxt').value.trim()});$('#mtxt').value=''}catch(err){toast(err.message)}}
+  for(const f of files){if(!/^image\//.test(f.type))continue;try{post({img:await Sync.putImg(code,rnd(),await shrink(f)),text:$('#mtxt').value.trim()});$('#mtxt').value=''}catch(err){toast(err.message)}}
 };
 
 /* ---- soru kartı ---- */
@@ -429,7 +473,7 @@ const msg=()=>room.chat.find(m=>m.id===lbId);
 function openLB(id){lbId=id;$('#lb').hidden=false;renderLB()}
 function renderLB(){
   const m=msg();if(!m){lbId=null;$('#lb').hidden=true;return}
-  $('#lbi').src=m.img||'';$('#lbw').textContent=m.who+' · '+hhmm(m.t);
+  $('#lbi').src=Sync.img(m.img);$('#lbw').textContent=m.who+' · '+hhmm(m.t);
   $('#lbPin').classList.toggle('on',!!m.pin);$('#lbPin').textContent=m.pin?'Kartı Kaldır':'Soru Kartı Olarak Sabitle';
   $('#lbOk').classList.toggle('on',!!m.solved);$('#lbOk').textContent=m.solved?'Çözüldü ✓':'Çözüldü';
   $('#notes').innerHTML=(m.notes||[]).map(n=>`<p><b>${esc(n.who)}</b> · ${hhmm(n.t)}<br>${esc(n.text)}</p>`).join('')||'<p class="sub">Henüz çözüm notu yok.</p>';
@@ -444,7 +488,7 @@ addEventListener('keydown',e=>{if(e.key==='Escape'){$('#modal').hidden=true;$('#
 
 /* ---- açılış: aynı sekmede oturumu geri yükle ---- */
 setMode('create');
-try{const ss=JSON.parse(sessionStorage.sr_sess||'null');if(ss&&Sync.load(ss.c))join(ss.c,ss.nick)}catch(e){sessionStorage.removeItem('sr_sess')}
+Sync.ready.then(async()=>{try{const ss=JSON.parse(sessionStorage.sr_sess||'null');if(ss&&await Sync.fetch(ss.c))join(ss.c,ss.nick)}catch(e){sessionStorage.removeItem('sr_sess')}});
 })();
 </script>
 </body>
